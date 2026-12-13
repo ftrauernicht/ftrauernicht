@@ -1,0 +1,123 @@
+name: Repository report
+
+# Answers the question "what is going on in my public repositories" on a
+# schedule, so nobody has to ask it. It reports only what needs a person:
+# open advisories, pull requests that have been sitting, workflow runs stuck
+# behind an approval gate, a red default branch, and settings that drift from
+# what every repository is expected to carry.
+#
+# It keeps ONE issue. A repeat run writes into the same issue instead of
+# opening a second one, and when there is nothing left to do the run closes it
+# itself. That shape is copied from links.yml in
+# fachinformatiker-anwendungsentwicklung, where it earned its keep: a finding
+# there could be dismissed in one sentence because the workflow had already
+# said what it was and would have closed itself.
+#
+# Why this exists at all: on 2026-12-12 fifteen Dependabot pull requests had
+# piled up across thirteen repositories, among them a green fix for a
+# high-severity advisory that had waited five days, and two repositories were
+# missing secret scanning. None of it was broken enough to notice, and all of
+# it was found only because somebody sat down and asked.
+
+on:
+  schedule:
+    # Mondays, 07:23 UTC. Not on the hour -- GitHub queues scheduled runs and
+    # the full hours are the most crowded. Expect it late anyway: the weekly
+    # run in the other repository regularly fires six to twelve hours after
+    # its cron, which is normal and not a fault.
+    - cron: '23 7 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - tools/repo-report/**
+      - .github/workflows/repo-report.yml
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test the renderer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      # Offline by design: importing report.mjs must not survey anything. If
+      # this step ever takes seconds instead of milliseconds, that guard broke.
+      - run: node tools/repo-report/report.test.mjs
+
+  report:
+    name: Survey and report
+    if: github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # GITHUB_TOKEN is scoped to this repository alone and cannot read another
+      # repository's Dependabot alerts -- it returns 403, which this script
+      # would correctly report as a failed query rather than as "no alerts".
+      # Hence a fine-grained token. It needs read-only access, nothing more;
+      # the required permissions are listed in tools/repo-report/README.md.
+      - name: Survey
+        id: survey
+        env:
+          GH_TOKEN: ${{ secrets.REPO_REPORT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Das Secret REPO_REPORT_TOKEN fehlt. Anleitung in tools/repo-report/README.md."
+            exit 1
+          fi
+          node tools/repo-report/report.mjs bericht.md | tee -a "$GITHUB_OUTPUT"
+          cat bericht.md >> "$GITHUB_STEP_SUMMARY"
+
+      # The issue lives in this repository, so the repository's own token
+      # writes it. Least privilege: the wide-reaching token above never gets
+      # write access anywhere.
+      - name: Open, update or close the one issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TITEL: Lagebericht der oeffentlichen Repositorys
+          FUNDE: ${{ steps.survey.outputs.findings }}
+          ANZAHL: ${{ steps.survey.outputs.count }}
+        run: |
+          set -euo pipefail
+
+          # The label has to exist before it can be attached, and `gh label
+          # create` fails on a label that is already there -- hence --force,
+          # which is create-or-update and idempotent.
+          gh label create wartung --color BFD4F2 --description "Wiederkehrende Pflege" --force
+
+          nummer=$(gh issue list --state open --label wartung --limit 100 \
+            --json number,title --jq "[.[] | select(.title == \"$TITEL\")] | .[0].number // empty")
+
+          if [ "$FUNDE" = "true" ]; then
+            if [ -n "$nummer" ]; then
+              gh issue comment "$nummer" --body-file bericht.md
+              echo "Issue #$nummer fortgeschrieben ($ANZAHL Funde)."
+            else
+              gh issue create --title "$TITEL" --body-file bericht.md --label wartung
+              echo "Neues Issue angelegt ($ANZAHL Funde)."
+            fi
+            exit 0
+          fi
+
+          # Nothing to do. An issue that nobody closes says the opposite of the
+          # truth a week later, so the run closes it itself.
+          if [ -n "$nummer" ]; then
+            gh issue close "$nummer" --reason completed \
+              --comment "Dieser Lauf findet nichts mehr. Schliesst sich selbst; bei neuen Funden schreibt der naechste Lauf ein neues Issue."
+            echo "Issue #$nummer geschlossen."
+          else
+            echo "Nichts zu tun, und kein offenes Issue. Keine Meldung."
+          fi
